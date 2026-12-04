@@ -4,12 +4,12 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 
 from . import market, news, zones
-from .config import Config
+from .config import Config, MSK
 from .giga import NewsJudge
 from .levels import (diff_levels, drop_override, load_aliases, load_bundled, load_override, parse_workbook,
                      save_override, snapshot)
@@ -21,7 +21,7 @@ LEVEL_LABEL = {1: "полезно знать", 2: "может изменить �
 LEVEL_ICON = {1: "🔹", 2: "🟠", 3: "🔴"}
 ZONE_SHORT = {zones.BUY: "покупка", zones.HOLD: "держать", zones.NEAR: "близко к продаже", zones.SELL: "продажа"}
 ASSUMPTION_NAMES = {
-    "usdrub": "курс доллара", "gold_usd": "цена золота", "key_rate_2027": "ставка ЦБ 2027", "ofz10": "доходность ОФЗ",
+    "usdrub": "курс доллара", "gold_usd": "цена золота", "key_rate_2027": "средняя ключевая ставка за 2027 год", "ofz10": "доходность ОФЗ",
     "p_peace": "вероятность мира", "t_peace": "срок до мира", "buy_disc": "граница зоны покупки",
     "sell_prem": "граница цены продажи", "ai_rf": "поправка ИИ на Россию", "ai_mkt": "рынок ИИ в 2030",
 }
@@ -39,6 +39,12 @@ def rub(x: float | None, d: int = 0) -> str:
 
 def pct(x: float | None) -> str:
     return "—" if x is None else f"{x:+.0%}"
+
+
+def msk_time(value: str | None) -> str:
+    if not value:
+        return "нет данных"
+    return datetime.fromisoformat(value).astimezone(MSK).strftime("%d.%m.%Y %H:%M МСК")
 
 
 def split_message(text: str, limit: int = 3900) -> list[str]:
@@ -72,7 +78,17 @@ class Advisor:
         for p in self.problems:
             log.warning(p)
         self.feed_status: dict[str, str] = {}
+        self.news_lock = asyncio.Lock()
+        self.health_lock = asyncio.Lock()
+        self.announcement_lock = asyncio.Lock()
+        self.quote_lock = asyncio.Lock()
         self.http = httpx.AsyncClient()
+        try:
+            self.moex = httpx.AsyncClient(verify=market.moex_ssl_context())
+        except (OSError, ValueError) as exc:
+            self.problems.append(f"Проверьте сертификаты в advisor/certs ({type(exc).__name__})")
+            log.error("Не загружены сертификаты НУЦ: %s", exc)
+            self.moex = self.http
 
     # ------------------------------------------------------------ какая модель действует
     def select_model(self) -> dict:
@@ -128,6 +144,7 @@ class Advisor:
                 lines.append("Изменились допущения: " + ", ".join(esc(ASSUMPTION_NAMES.get(k, k)) for k in ach) + ".")
         lines.append("")
         lines.append(self.forecast_overview())
+        lines.append(self.quote_time_text())
         lines.append("Подробно по каждой бумаге — /forecast или /forecast SBER.")
         return "\n".join(lines)
 
@@ -142,13 +159,12 @@ class Advisor:
         if key == "MACRO":
             a = self.levels.get("assumptions", {})
             m = self.aliases.get("MACRO", {})
-            thesis = (
-                f"Модель исходит из: средняя ключевая ставка в 2027 — {a.get('key_rate_2027', 0.13):.1%}; "
-                f"мир и снятие санкций через {a.get('t_peace', 5):.0f} лет с вероятностью {a.get('p_peace', 0.5):.0%}; "
-                f"курс {a.get('usdrub', 85):.0f} ₽/$; золото ${a.get('gold_usd', 3800):,.0f}.".replace(",", " ")
-            )
-            return {"ticker": "МАКРО", "name": m.get("name", "Макро и геополитика"), "thesis": thesis,
-                    "breaks": m.get("breaks", []), "watch": m.get("watch", [])}
+            units = {"key_rate_2027": ".1%", "usdrub": ".2f", "gold_usd": ".0f",
+                     "p_peace": ".0%", "t_peace": ".0f", "ofz10": ".1%"}
+            levers = [(ASSUMPTION_NAMES[k], format(a[k], fmt)) for k, fmt in units.items() if a.get(k) is not None]
+            return {"ticker": "МАКРО", "name": m.get("name", "Макро и геополитика"),
+                    "thesis": "Оцени влияние решений и новых официальных данных на допущения.",
+                    "levers": levers, "breaks": m.get("breaks", []), "watch": m.get("watch", [])}
         for it in self.issuers():
             if it["ticker"] == key:
                 return it
@@ -215,16 +231,13 @@ class Advisor:
         return "\n".join(lines)
 
     async def forecast_text(self, ticker: str | None = None) -> str:
-        try:
-            prices = await self.fetch_prices()
-        except Exception:  # noqa: BLE001
-            prices = (self.storage.get("last_quotes") or {}).get("prices", {})
+        prices, note = await self.prices_for_display()
         items = self.issuers()
         if ticker:
             items = [i for i in items if i["ticker"] == ticker.upper()]
             if not items:
                 return f"В модели нет бумаги {esc(ticker)}. Есть: {', '.join(self.tickers())}."
-        head = f"📘 <b>Прогноз по модели</b> · обновлена {esc(self.levels.get('updated', ''))} · {esc(self.levels.get('source', ''))}"
+        head = f"📘 <b>Прогноз по модели</b> · {esc(self.levels.get('source', ''))}\n{self.quote_time_text()}{note}"
         cards = [self.forecast_card(i, (prices.get(i["ticker"]) or {}).get("price")) for i in items]
         body = "\n\n".join(cards)
         if not ticker:
@@ -233,11 +246,28 @@ class Advisor:
 
     # ------------------------------------------------------------ котировки
     async def fetch_prices(self) -> dict[str, dict]:
-        if not self.tickers():
-            return {}
-        prices = await market.fetch_shares(self.http, self.tickers())
-        self.storage.set("last_quotes", {"at": now().isoformat(), "prices": prices})
-        return prices
+        async with self.quote_lock:
+            tickers = self.tickers()
+            if not tickers:
+                return {}
+            prices = await asyncio.wait_for(market.fetch_shares(self.moex, tickers), timeout=24)
+            if tickers != self.tickers():
+                raise RuntimeError("Модель сменилась во время запроса")
+            self.storage.set("last_quotes", {"at": now().isoformat(), "prices": prices})
+            return prices
+
+    def quote_time_text(self) -> str:
+        saved = self.storage.get("last_quotes") or {}
+        return "Последняя загрузка котировок · " + msk_time(saved.get("at"))
+
+    async def prices_for_display(self) -> tuple[dict, str]:
+        try:
+            prices = await self.fetch_prices()
+            return prices, ""
+        except Exception as exc:
+            prices = (self.storage.get("last_quotes") or {}).get("prices", {})
+            status = "Показаны сохранённые цены" if prices else "Сохранённых цен пока нет"
+            return prices, f"\n⚠️ Мосбиржа · {market.market_error(exc)}. {status}."
 
     async def check_quotes(self, silent: bool = False) -> list[str]:
         prices = await self.fetch_prices()
@@ -274,7 +304,7 @@ class Advisor:
             async with sem:
                 try:
                     raw = await news.fetch_feed(self.http, f["url"])
-                    items = news.normalize_entries(raw, f["name"])
+                    items = await asyncio.to_thread(news.normalize_entries, raw, f["name"])
                     self.feed_status[f["name"]] = f"ok ({len(items)})"
                     return f, items
                 except Exception as e:  # noqa: BLE001
@@ -284,60 +314,102 @@ class Advisor:
         return await asyncio.gather(*(one(f) for f in feeds))
 
     async def check_news(self) -> list[str]:
+        if self.news_lock.locked():
+            return []
+        async with self.news_lock:
+            return await self._review_news()
+
+    async def _review_news(self) -> list[str]:
         baseline = not self.storage.get("news_initialized", False)
         results = await self._fetch_all_feeds()
         cutoff = now() - timedelta(hours=self.cfg.news_lookback_hours)
-        candidates = []
-        for f, items in results:
-            for it in items:
-                if it["published"] < cutoff:
+        candidates = {}
+        for saved in self.storage.pending_news(cutoff):
+            item = dict(saved)
+            item["published"] = datetime.fromisoformat(item["published"])
+            candidates[item["dedup"]] = item
+        for _, items in results:
+            for item in items:
+                if item["published"] < cutoff:
                     continue
-                keys = self.matcher.match(f"{it['title']} {it['summary']}")
-                for key in keys:
-                    dk = news.dedup_key(key, it["title"])
-                    nid = f"{it['id']}:{key}"
-                    if self.storage.news_seen(nid, dk):
+                for key in self.matcher.match(f"{item['title']} {item['summary']}"):
+                    dedup = news.dedup_key(key, item["title"])
+                    nid = f"{item['id']}:{key}"
+                    if self.storage.news_seen(nid, dedup):
                         continue
-                    candidates.append((key, it, nid, dk))
-        # одна и та же новость могла прийти из нескольких лент
-        uniq, seen_dk = [], set()
-        for c in candidates:
-            if c[3] not in seen_dk:
-                seen_dk.add(c[3])
-                uniq.append(c)
+                    # Из копий одного заголовка предпочтительнее самая подробная выдержка.
+                    if dedup in candidates and len(candidates[dedup]["summary"]) >= len(item["summary"]):
+                        continue
+                    candidates[dedup] = {**item, "id": nid, "ticker": key, "dedup": dedup, "pending": 0}
 
         alerts = []
-        calls = 0
-        for key, it, nid, dk in sorted(uniq, key=lambda c: c[1]["published"]):
-            row = {"id": nid, "dedup": dk, "ticker": key, "title": it["title"], "link": it["link"],
-                   "source": it["source"], "published": it["published"].isoformat()}
+        recent = [r for r in self.storage.recent_news(24, 2) if r["sent"] and r["evidence"]]
+        analyzed = errors = filtered = deferred = 0
+        # Общий предел времени не позволяет одной ленте занимать весь час.
+        deadline = asyncio.get_running_loop().time() + 180
+
+        def priority(item):
+            score = news.heuristic_level(item["title"] + " " + item["summary"])
+            return score, item["published"]
+
+        for item in sorted(candidates.values(), key=priority, reverse=True):
+            key, title = item["ticker"], item["title"]
+            row = {**item, "published": item["published"].isoformat(), "summary": "", "pending": 0,
+                   "reason": "", "level": 1, "impact": "", "evidence": "", "sent": 0}
             if baseline:
-                self.storage.add_news({**row, "level": -1, "reason": "до первого запуска", "impact": ""})
+                self.storage.add_news({**row, "level": -1, "reason": "до первого запуска"})
+                continue
+            preset = news.prefilter(key, title, item["summary"])
+            if preset is not None:
+                filtered += 1
+                self.storage.add_news({**row, "level": preset, "reason": "предварительный фильтр"})
                 continue
             issuer = self.issuer_for_key(key)
-            if calls < self.cfg.gigachat_max_calls or not self.judge.enabled:
-                res = await self.judge.judge(issuer, it)
-                calls += 1 if self.judge.enabled else 0
+            res = None
+            if not self.judge.enabled:
+                row["reason"] = "GigaChat не подключён"
+            elif analyzed + errors >= self.cfg.gigachat_max_calls or asyncio.get_running_loop().time() >= deadline:
+                deferred += 1
+                row.update(reason="ожидает проверки", pending=item["pending"] or 1, summary=item["summary"])
             else:
-                res = {"relevant": True, "level": news.heuristic_level(it["title"]), "reason": "оценка по ключевым словам (лимит GigaChat на этот запуск)",
-                       "impact": "", "by": "rules"}
-            level = res["level"] if res["relevant"] else 0
-            self.storage.add_news({**row, "level": level, "reason": res["reason"], "impact": res["impact"]})
-            if level >= 2:
-                alerts.append(self.news_alert_text(issuer, it, level, res))
-                self.storage.mark_news_sent(nid)
-        if baseline:
+                res = await self.judge.judge(issuer, item)
+                row["reason"] = res["reason"]
+                if res["by"] == "gigachat":
+                    analyzed += 1
+                    level = res["level"] if res["relevant"] else 0
+                    row.update(level=level, impact=res["impact"], evidence=res.get("evidence", ""))
+                else:
+                    errors += 1
+                    if item["pending"] != 2:
+                        row.update(pending=2, summary=item["summary"])
+            if row["level"] >= 2 and (not row["evidence"] or not row["impact"]):
+                row["level"] = 1
+            if row["level"] >= 2:
+                if any(r["level"] >= row["level"] and news.same_event(row, r) for r in recent):
+                    filtered += 1
+                else:
+                    row["sent"] = 1
+            if self.storage.add_news(row) and row["sent"] and res:
+                recent.append(row)
+                alerts.append(self.news_alert_text(issuer, item, row["level"], res))
+        if baseline and (any(items for _, items in results) or any(s.startswith("ok") for s in self.feed_status.values())):
             self.storage.set("news_initialized", True)
-        self.storage.set("last_news_check", now().isoformat())
+        self.storage.record_news_run(analyzed, errors, filtered, deferred)
+        log.info("News review: analyzed=%s errors=%s filtered=%s deferred=%s signals=%s",
+                 analyzed, errors, filtered, deferred, len(alerts))
         return alerts
 
     def news_alert_text(self, issuer: dict, it: dict, level: int, res: dict) -> str:
         t = issuer["ticker"]
         lines = [
             f"{LEVEL_ICON[level]} <b>{esc(t)}</b> · {LEVEL_LABEL[level]}",
-            f"<a href=\"{esc(it['link'])}\">{esc(it['title'])}</a>",
+            f"<a href=\"{html.escape(it['link'], quote=True)}\">{esc(it['title'])}</a>",
             f"<i>{esc(it['source'])}, {it['published'].strftime('%d.%m %H:%M')}</i>",
         ]
+        if res.get("evidence"):
+            lines.append(f"Факт из ленты · «{esc(res['evidence'])}»")
+        if res.get("basis"):
+            lines.append(f"В Excel · {esc(res['basis'])}")
         if res.get("reason"):
             lines.append(f"Почему: {esc(res['reason'])}")
         if res.get("impact"):
@@ -353,7 +425,7 @@ class Advisor:
         except Exception as e:  # noqa: BLE001
             out["usdrub_err"] = e.__class__.__name__
         try:
-            g = await market.fetch_gold_rub_per_gram(self.http)
+            g = await market.fetch_gold_rub_per_gram(self.http, self.moex)
             if out.get("usdrub"):
                 out["gold_usd"] = market.gold_usd_per_oz(g, out["usdrub"])
         except Exception as e:  # noqa: BLE001
@@ -383,16 +455,12 @@ class Advisor:
         return alerts
 
     # ------------------------------------------------------------ тексты
-    async def status_text(self) -> str:
-        try:
-            prices = await self.fetch_prices()
-            when = now()
+    async def status_text(self, *, just_checked: bool = False) -> str:
+        if just_checked:
+            prices = (self.storage.get("last_quotes") or {}).get("prices", {})
             note = ""
-        except Exception as e:  # noqa: BLE001
-            saved = self.storage.get("last_quotes") or {}
-            prices = saved.get("prices", {})
-            when = None
-            note = f"\n⚠️ Биржа не ответила ({e.__class__.__name__}), показываю последние сохранённые цены."
+        else:
+            prices, note = await self.prices_for_display()
         rows = [f"{'Бумага':<6}{'Цена':>9}{'Справ.':>9}{'Потенц.':>8}  Зона"]
         tot_now = tot_fair = 0.0
         for lv in self.issuers():
@@ -407,14 +475,16 @@ class Advisor:
             q = lv.get("qty") or 0
             tot_now += q * p
             tot_fair += q * lv["fair"]
-        head = "📋 <b>Бумаги против модели</b>"
-        if when:
-            head += f" · {when.strftime('%d.%m %H:%M')} МСК, задержка биржи ~15 мин"
+        head = "📋 <b>Бумаги против модели</b>\n" + self.quote_time_text()
+        if not note and prices:
+            head += " · задержка биржи ~15 мин"
         body = "<pre>" + esc("\n".join(rows)) + "</pre>"
         port = ""
-        if tot_now:
+        if any(lv.get("qty") and lv["ticker"] not in prices for lv in self.issuers()):
+            port = "\nДля итога по портфелю не хватает цен по открытым позициям."
+        elif tot_now:
             port = f"\nАкции в портфелях: {rub(tot_now)} ₽ · по справедливым ценам {rub(tot_fair)} ₽ ({pct(tot_fair / tot_now - 1)})."
-        src = f"\n<i>Модель: {esc(self.levels.get('source', 'levels.json'))}, обновлена {esc(self.levels.get('updated', ''))}</i>"
+        src = f"\n<i>Модель: {esc(self.levels.get('source', 'levels.json'))}, загружена {esc(self.levels.get('updated', ''))}</i>"
         return head + "\n" + body + port + note + src
 
     def _days(self) -> str:
@@ -436,15 +506,18 @@ class Advisor:
             "\n<i>Подробный прогноз — /forecast. Модель обновляется через GitHub: model/model.xlsx.</i>"
 
     def news_text(self, hours: int = 24, min_level: int = 1, limit: int = 15) -> str:
-        rows = self.storage.recent_news(hours, min_level)
-        if not rows:
+        groups = news.group_digest(self.storage.recent_news(hours, min_level))
+        if not groups:
             return f"За последние {hours} ч важных новостей по вашим бумагам нет."
-        lines = [f"📰 <b>Новости за {hours} ч</b> (важные сверху)"]
-        for r in rows[:limit]:
-            lvl = max(1, min(3, r["level"]))
-            lines.append(f"{LEVEL_ICON[lvl]} <b>{esc(r['ticker'])}</b> <a href=\"{esc(r['link'])}\">{esc(r['title'])}</a> — <i>{esc(r['source'])}</i>")
-        if len(rows) > limit:
-            lines.append(f"…и ещё {len(rows) - limit}.")
+        lines = [f"📰 <b>Новости за {hours} ч</b>"]
+        for row, count in groups[:limit]:
+            level = max(1, min(3, row["level"]))
+            link = html.escape(row["link"], quote=True)
+            title = esc(row["title"][:230])
+            prefix = "Обзор ставки · " if news.rate_comment(row) and count > 1 else ""
+            copies = f" · публикаций {count}" if count > 1 else ""
+            lines.append(f"{LEVEL_ICON[level]} <b>{esc(row['ticker'])}</b> {prefix}"
+                         f"<a href=\"{link}\">{title}</a> — <i>{esc(row['source'])}</i>{copies}")
         return "\n".join(lines)
 
     async def digest_text(self) -> str:
@@ -463,21 +536,38 @@ class Advisor:
 
     async def health_text(self) -> str:
         lines = ["🩺 <b>Проверка бота</b>"]
-        try:
-            p = await market.fetch_shares(self.http, (self.tickers() or ["SBER"])[:2])
-            sample = ", ".join(f"{k} {v['price']}" for k, v in p.items())
-            lines.append(f"Мосбиржа: ok ({sample})")
-        except Exception as e:  # noqa: BLE001
-            lines.append(f"Мосбиржа: ошибка {e.__class__.__name__}")
-        vals = await self.macro_values()
-        lines.append(f"Курс доллара: {rub(vals.get('usdrub'), 2) if vals.get('usdrub') else 'ошибка ' + vals.get('usdrub_err', '')}")
-        lines.append(f"Золото: {('$' + rub(vals.get('gold_usd'))) if vals.get('gold_usd') else 'ошибка ' + vals.get('gold_err', '')}")
-        await self._fetch_all_feeds()
+        prices, vals, _, ping = await asyncio.gather(
+            self.fetch_prices(), self.macro_values(), self._fetch_all_feeds(), self.judge.ping(),
+            return_exceptions=True,
+        )
+        if isinstance(prices, Exception):
+            lines.append(f"Мосбиржа · {market.market_error(prices)}")
+        elif prices:
+            sample = ", ".join(f"{k} {v['price']}" for k, v in list(prices.items())[:2])
+            lines.append(f"Мосбиржа · получено цен {len(prices)} из {len(self.tickers())} ({sample})")
+        else:
+            lines.append("Мосбиржа · в модели нет бумаг для проверки")
+        lines.append(self.quote_time_text())
+        if isinstance(vals, dict):
+            lines.append(f"Курс доллара · {rub(vals['usdrub'], 2)} ₽" if vals.get("usdrub")
+                         else "Курс доллара · ошибка " + esc(vals.get("usdrub_err")))
+            lines.append(f"Золото · {rub(vals['gold_usd'])} $" if vals.get("gold_usd")
+                         else "Золото · ошибка " + esc(vals.get("gold_err")))
+        else:
+            lines.append("Курс и золото · ошибка проверки")
         ok = sum(1 for v in self.feed_status.values() if v.startswith("ok"))
-        lines.append(f"Ленты новостей: работают {ok} из {len(self.feed_status)}")
+        lines.append(f"Ленты новостей · работают {ok} из {len(self.feed_status)}")
         bad = [f"  • {esc(k)}: {esc(v)}" for k, v in self.feed_status.items() if not v.startswith("ok")]
         lines += bad[:10]
-        lines.append(f"GigaChat: {esc(await self.judge.ping())}")
+        lines.append(f"GigaChat · {esc(ping) if isinstance(ping, str) else 'ошибка проверки'}")
+        stats = self.storage.news_stats()
+        lines.append("Последняя проверка новостей · " + msk_time(self.storage.get("last_news_check")))
+        lines.append(f"За 24 ч · проверок {stats['runs']}, оценок ИИ {stats['analyzed']}, "
+                     f"ошибок ИИ {stats['errors']}, отфильтровано {stats['filtered']}")
+        cutoff = now() - timedelta(hours=self.cfg.news_lookback_hours)
+        lines.append(f"В очереди на анализ · {self.storage.pending_count(cutoff)}")
+        if self.news_lock.locked():
+            lines.append("Сейчас идёт анализ новостей")
         origin = {"github": "из GitHub", "chat": "присланная в чат"}.get(self.levels.get("_origin"), "")
         lines.append(f"Модель: {len(self.issuers())} бумаг, {origin}, файл {esc(self.levels.get('source', 'levels.json'))}, версия {esc(self.levels.get('version', ''))}")
         if self.levels.get("_where"):

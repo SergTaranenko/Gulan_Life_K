@@ -1,6 +1,7 @@
 """Telegram: команды, расписание, приём Excel-книги с моделью."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from functools import wraps
 
@@ -8,6 +9,7 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from . import market
 from .config import Config
 from .levels import ModelFileError
 from .service import Advisor, split_message
@@ -27,7 +29,7 @@ HELP = """Я слежу за котировками и новостями по �
 /check — проверить котировки сейчас
 /checknews — проверить новости сейчас
 /macro — курс и золото против допущений модели
-/health — что работает, а что нет
+/health — источники, время загрузки цен, очередь и ошибки ИИ
 
 <b>Когда я пишу сам</b>
 • бумага сменила зону: покупка / держать / близко к продаже / продажа
@@ -50,6 +52,7 @@ def owner_only(fn):
             if update.effective_message:
                 await update.effective_message.reply_text("Это личный бот.")
             return
+        log.info("Telegram command received: %s", fn.__name__)
         return await fn(update, context)
 
     return wrapper
@@ -96,8 +99,13 @@ async def send_model_file(bot, chat_id: int, adv: Advisor, caption: str = "Кн�
 
 async def announce_if_pending(bot, adv: Advisor, chat_id: int | None) -> None:
     """Прислать прогноз, если действующая модель владельцу ещё не отправлялась (после обновления в GitHub)."""
-    if not chat_id:
+    if not chat_id or adv.announcement_lock.locked():
         return
+    async with adv.announcement_lock:
+        await send_announcement(bot, adv, chat_id)
+
+
+async def send_announcement(bot, adv: Advisor, chat_id: int):
     pending = adv.pending_announcement()
     if not pending:
         return
@@ -179,18 +187,24 @@ async def cmd_check(update, context):
     try:
         alerts = await adv.check_quotes()
     except Exception as e:  # noqa: BLE001
-        await reply(update, f"Биржа не ответила: {e.__class__.__name__}. Попробую в следующий раз по расписанию.")
+        await reply(update, f"Мосбиржа · {market.market_error(e)}.\n{adv.quote_time_text()}")
         return
     await reply(update, "\n\n".join(alerts) if alerts else "Смен зон нет.")
-    await reply(update, await adv.status_text())
+    await reply(update, await adv.status_text(just_checked=True))
 
 
 @owner_only
 async def cmd_checknews(update, context):
     adv: Advisor = context.application.bot_data["advisor"]
-    await reply(update, "Проверяю ленты, это может занять минуту…")
+    if adv.news_lock.locked():
+        await reply(update, "Анализ уже идёт. Статистика доступна в /health.")
+        return
+    await reply(update, "Проверяю ленты и оцениваю свежие публикации…")
     alerts = await adv.check_news()
-    await reply(update, "\n\n".join(alerts) if alerts else "Новых важных новостей нет. Всё, что полезно знать, — в /news.")
+    if alerts:
+        await reply(update, "\n\n".join(alerts))
+    else:
+        await reply(update, "Новых срочных сигналов нет. Сводка в /news, очередь и ошибки в /health.")
 
 
 @owner_only
@@ -212,8 +226,17 @@ async def cmd_macro(update, context):
 
 @owner_only
 async def cmd_health(update, context):
-    await reply(update, "Проверяю источники, это займёт до минуты…")
-    await reply(update, await context.application.bot_data["advisor"].health_text())
+    adv = context.application.bot_data["advisor"]
+    if adv.health_lock.locked():
+        await reply(update, "Проверка уже идёт. Результат придёт сюда.")
+        return
+    async with adv.health_lock:
+        await reply(update, "Проверяю источники…")
+        try:
+            report = await asyncio.wait_for(adv.health_text(), timeout=75)
+        except TimeoutError:
+            report = "Проверка заняла больше 75 секунд. " + adv.quote_time_text()
+        await reply(update, report)
 
 
 @owner_only
@@ -234,7 +257,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(update, msg)
     try:
         await adv.check_quotes(silent=True)
-        await reply(update, await adv.status_text())
+        await reply(update, await adv.status_text(just_checked=True))
     except Exception as e:  # noqa: BLE001
         await reply(update, f"Модель сохранена, но биржа сейчас не ответила ({e.__class__.__name__}). Зоны пересчитаю по расписанию.")
 
@@ -293,7 +316,8 @@ async def job_digest(context: ContextTypes.DEFAULT_TYPE):
         log.exception("digest job failed")
 
 
-async def on_startup(app: Application):
+async def startup_checks(context: ContextTypes.DEFAULT_TYPE):
+    app = context.application
     adv: Advisor = app.bot_data["advisor"]
     cfg: Config = app.bot_data["cfg"]
     # первая проверка котировок — молча, чтобы запомнить текущие зоны
@@ -308,28 +332,53 @@ async def on_startup(app: Application):
         log.exception("startup announcement failed")
 
 
+async def on_shutdown(app: Application):
+    adv = app.bot_data["advisor"]
+    await adv.http.aclose()
+    if adv.moex is not adv.http:
+        await adv.moex.aclose()
+    if adv.judge.enabled:
+        await adv.judge.client.aclose()
+    adv.storage.db.close()
+
+
+async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    error = type(context.error).__name__
+    if isinstance(update, Update) and update.effective_message:
+        log.error("Telegram handler error: %s", error)
+        if update.effective_chat and update.effective_chat.id == owner_id(context):
+            await update.effective_message.reply_text(f"Ошибка команды ({error}). Проверьте /health.")
+    else:
+        log.error("Telegram polling or background job error: %s", error)
+
+
 def build_app(cfg: Config, advisor: Advisor | None = None) -> Application:
     if not cfg.telegram_token:
         raise SystemExit("Не задан TELEGRAM_TOKEN — токен бота от @BotFather.")
-    app = Application.builder().token(cfg.telegram_token).post_init(on_startup).build()
+    app = (Application.builder().token(cfg.telegram_token)
+           .get_updates_connect_timeout(10).get_updates_read_timeout(15)
+           .post_shutdown(on_shutdown).build())
+    app.add_error_handler(on_error)
     app.bot_data["cfg"] = cfg
     app.bot_data["advisor"] = advisor or Advisor(cfg)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("forecast", cmd_forecast))
+    app.add_handler(CommandHandler("forecast", cmd_forecast, block=False))
     app.add_handler(CommandHandler("model", cmd_model))
-    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("status", cmd_status, block=False))
     app.add_handler(CommandHandler("levels", cmd_levels))
     app.add_handler(CommandHandler("news", cmd_news))
-    app.add_handler(CommandHandler("digest", cmd_digest))
-    app.add_handler(CommandHandler("check", cmd_check))
-    app.add_handler(CommandHandler("checknews", cmd_checknews))
-    app.add_handler(CommandHandler("macro", cmd_macro))
-    app.add_handler(CommandHandler("health", cmd_health))
+    app.add_handler(CommandHandler("digest", cmd_digest, block=False))
+    app.add_handler(CommandHandler("check", cmd_check, block=False))
+    app.add_handler(CommandHandler("checknews", cmd_checknews, block=False))
+    app.add_handler(CommandHandler("macro", cmd_macro, block=False))
+    app.add_handler(CommandHandler("health", cmd_health, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
 
     jq = app.job_queue
+    # Запрос котировок при старте не задерживает получение команд Telegram.
+    jq.run_once(startup_checks, when=1, name="startup-checks")
     for t in cfg.quote_times:
         jq.run_daily(job_quotes, time=t, name=f"quotes-{t.strftime('%H%M')}")
     jq.run_repeating(job_news, interval=cfg.news_interval_min * 60, first=90, name="news")

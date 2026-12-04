@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS news (
 );
 CREATE INDEX IF NOT EXISTS news_dedup ON news (dedup);
 CREATE INDEX IF NOT EXISTS news_created ON news (created_at);
+CREATE TABLE IF NOT EXISTS news_runs (
+    checked TEXT PRIMARY KEY, analyzed INTEGER, errors INTEGER, filtered INTEGER, deferred INTEGER
+);
 CREATE TABLE IF NOT EXISTS macro_alerts (item TEXT PRIMARY KEY, last_sent TEXT);
 """
 
@@ -36,7 +39,17 @@ class Storage:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        self.db.commit()
+        # Обновление ранее созданного state.db сохраняет записи и настройки владельца.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(news)")}
+            if "summary" not in columns:
+                self.db.execute("ALTER TABLE news ADD COLUMN summary TEXT DEFAULT ''")
+            if "evidence" not in columns:
+                self.db.execute("ALTER TABLE news ADD COLUMN evidence TEXT DEFAULT ''")
+            if "pending" not in columns:
+                self.db.execute("ALTER TABLE news ADD COLUMN pending INTEGER DEFAULT 0")
+            self.db.execute("CREATE INDEX IF NOT EXISTS news_queue ON news(pending, published)")
 
     # --- kv
     def get(self, key: str, default=None):
@@ -74,17 +87,47 @@ class Storage:
         since = (now() - timedelta(hours=within_hours)).isoformat()
         return self.db.execute("SELECT 1 FROM news WHERE dedup=? AND created_at>=?", (dedup, since)).fetchone() is not None
 
-    def add_news(self, item: dict) -> None:
-        self.db.execute(
-            "INSERT OR IGNORE INTO news (id, dedup, ticker, title, link, source, published, level, reason, impact, created_at, sent) "
-            "VALUES (:id, :dedup, :ticker, :title, :link, :source, :published, :level, :reason, :impact, :created_at, :sent)",
-            {"sent": 0, "created_at": now().isoformat(), **item},
-        )
-        self.db.commit()
+    def add_news(self, item: dict) -> bool:
+        # pending = 1 ждёт свободного лимита, 2 ждёт второй попытки после ошибки.
+        with self.db:
+            result = self.db.execute(
+                """INSERT INTO news (id, dedup, ticker, title, link, source, published, level, reason,
+                                     impact, created_at, sent, summary, evidence, pending)
+                   VALUES (:id, :dedup, :ticker, :title, :link, :source, :published, :level, :reason,
+                           :impact, :created_at, :sent, :summary, :evidence, :pending)
+                   ON CONFLICT(id) DO UPDATE SET level=excluded.level, reason=excluded.reason,
+                       impact=excluded.impact, sent=excluded.sent, summary=excluded.summary,
+                       evidence=excluded.evidence, pending=excluded.pending
+                   WHERE news.pending > 0 AND news.sent=0""",
+                {"sent": 0, "created_at": now().isoformat(), "pending": 0, "summary": "", "evidence": "", **item},
+            )
+        return result.rowcount == 1
 
-    def mark_news_sent(self, news_id: str) -> None:
-        self.db.execute("UPDATE news SET sent=1 WHERE id=?", (news_id,))
-        self.db.commit()
+    def pending_news(self, cutoff: datetime) -> list[sqlite3.Row]:
+        with self.db:
+            self.db.execute("UPDATE news SET pending=0, summary='' WHERE pending>0 AND published<?",
+                            (cutoff.isoformat(),))
+        return self.db.execute("SELECT * FROM news WHERE pending>0 AND sent=0").fetchall()
+
+    def pending_count(self, cutoff: datetime) -> int:
+        return self.db.execute(
+            "SELECT COUNT(*) FROM news WHERE pending>0 AND published>=? AND sent=0", (cutoff.isoformat(),)
+        ).fetchone()[0]
+
+    def record_news_run(self, analyzed: int, errors: int, filtered: int, deferred: int) -> None:
+        at = now()
+        with self.db:
+            self.db.execute("INSERT INTO news_runs VALUES (?, ?, ?, ?, ?)",
+                            (at.isoformat(), analyzed, errors, filtered, deferred))
+            self.db.execute("DELETE FROM news_runs WHERE checked<?", ((at - timedelta(days=2)).isoformat(),))
+        self.set("last_news_check", at.isoformat())
+
+    def news_stats(self) -> sqlite3.Row:
+        return self.db.execute(
+            """SELECT COUNT(*) AS runs, COALESCE(SUM(analyzed), 0) AS analyzed,
+               COALESCE(SUM(errors), 0) AS errors, COALESCE(SUM(filtered), 0) AS filtered
+               FROM news_runs WHERE checked>=?""", ((now() - timedelta(hours=24)).isoformat(),)
+        ).fetchone()
 
     def recent_news(self, hours: int = 24, min_level: int = 1) -> list[sqlite3.Row]:
         since = (now() - timedelta(hours=hours)).isoformat()

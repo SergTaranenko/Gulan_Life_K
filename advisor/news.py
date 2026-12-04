@@ -112,11 +112,98 @@ class Matcher:
 
 
 def dedup_key(ticker: str, title: str) -> str:
-    norm = re.sub(r"[^\w]+", "", title.lower())[:70]
+    norm = re.sub(r"[^\w]+", "", title.casefold().replace("ё", "е"))
     return f"{ticker}:{norm}"
 
 
-# --------------------------------------------------------------- запасная оценка без GigaChat
+_RATE = re.compile(r"ключев\w* ставк|ставк\w* (?:цб|банка россии)|набиуллин", re.I)
+_DECISION = re.compile(
+    r"(?:цб(?: рф)?|банк россии|регулятор)\s+(?:вновь\s+)?"
+    r"(?:повысил|снизил|сохранил|оставил|пересмотрел|изменил|обновил|опубликовал прогноз)\b", re.I
+)
+_NOISE = re.compile(
+    r"конкурс\w* (?:годовых |корпоративных )?отчетов|обзор графика|технический анализ акций|"
+    r"как сделать путь атакующего|лучший годовой отчет", re.I
+)
+_MATERIAL = re.compile(
+    r"(?:объявил|утвердил|рекомендовал|раскрыл|опубликовал|отменил|заключил|пересмотрел)\w*"
+    r".{0,65}(?:дивиденд|сделк|контракт|результат|отчетность|прогноз)|"
+    r"чистая прибыль|выручка (?:выросла|снизилась)|дефолт|делистинг|остановк\w* сервис", re.I
+)
+
+
+def prefilter(ticker: str, title: str, summary: str) -> int | None:
+    """Отсечь очевидный шум до расходования лимита. None передаёт решение модели."""
+    title = title.casefold().replace("ё", "е")
+    text = f"{title} {summary.casefold()}".replace("ё", "е")
+    if ticker == "GAZP":
+        # Газпромбанк и Газпром нефть часто совпадают с названием материнской компании.
+        remaining = re.sub(r"газпром\s*(?:банк\w*|нефт\w*)", "", text)
+        if remaining != text and not re.search(r"\b(?:газпром\w*|gazp|сил[аы] сибири|миллер)\b", remaining):
+            return 0
+    if _MATERIAL.search(text) or _DECISION.search(text):
+        return None
+    if ticker == "YDEX" and "восстанов" in title and re.search(r"сервис|цод|сбо[яюйе]|атак", text):
+        if not re.search(r"ущерб|убытк|нов\w* атак|повторн\w* атак|вновь|приостанов|остановк\w* сервис", text):
+            return 1
+    if _NOISE.search(title):
+        return 0
+    if ticker == "MACRO" and _RATE.search(text):
+        if "?" in title or re.search(r"аналитик\w*|объяснил\w*|близится день|что ждет|допустил\w*|когда цб|сценарий снижения", title):
+            return 1
+    return None
+
+
+def rate_comment(row) -> bool:
+    return (row["ticker"] == "MACRO" and row["level"] == 1
+            and bool(_RATE.search(row["title"])) and not _DECISION.search(row["title"]))
+
+
+def same_event(first, second) -> bool:
+    """Сравниваем факты внутри одного тикера. Числа и направление изменения существенны."""
+    if first["ticker"] != second["ticker"]:
+        return False
+    left, right = first["title"].casefold(), second["title"].casefold()
+    if left == right:
+        return True
+    numbers = r"\d+(?:[.,]\d+)?%?"
+    if re.findall(numbers, left) != re.findall(numbers, right):
+        return False
+    if first["evidence"] and second["evidence"]:
+        if re.findall(numbers, first["evidence"]) != re.findall(numbers, second["evidence"]):
+            return False
+    changes = r"\b(?:не|отказ\w*|сниз\w*|сократ\w*|повыс\w*|увелич\w*|отмен\w*|одобр\w*|утверд\w*|рекоменд\w*|опроверг\w*)\b"
+    if set(re.findall(changes, left)) != set(re.findall(changes, right)):
+        return False
+    if len(first["evidence"].split()) >= 5 and first["evidence"].casefold() == second["evidence"].casefold():
+        return True
+    a, b = set(re.findall(r"\w+", left)), set(re.findall(r"\w+", right))
+    return len(a & b) >= 4 and len(a & b) >= 0.84 * len(a | b)
+
+
+def group_digest(rows) -> list[tuple[dict, int]]:
+    # Важные сообщения идут первыми. Обзоры ставки занимают одну строку сводки.
+    groups = []
+    for raw in rows:
+        row = dict(raw)
+        if (row["reason"] or "").startswith("оценка по ключевым словам"):
+            row["level"] = 1
+        if prefilter(row["ticker"], row["title"], "") == 0 and not row["evidence"]:
+            continue
+        for group in groups:
+            lead = group[0]
+            if (rate_comment(lead) and rate_comment(row)) or same_event(lead, row):
+                group[1] += 1
+                if row["level"] > lead["level"]:
+                    group[0] = row
+                break
+        else:
+            groups.append([row, 1])
+    groups.sort(key=lambda pair: (pair[0]["level"], pair[0]["published"]), reverse=True)
+    return [(row, count) for row, count in groups]
+
+
+# Ключевые слова задают очерёдность проверки, но не формируют срочный сигнал.
 LEVEL3 = ["дефолт", "банкрот", "национализ", "арест актив", "отказ от дивиденд", "не будет выплачивать дивиденд",
           "приостанов", "делистинг", "уголовн", "атак", "авари", "пожар", "санкции против"]
 LEVEL2 = ["дивиденд", "отчет", "отчёт", "мсфо", "рсбу", "прибыл", "выручк", "ebitda", "oibda", "гайденс", "прогноз",

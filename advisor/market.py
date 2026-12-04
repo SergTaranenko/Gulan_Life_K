@@ -1,9 +1,13 @@
 """Котировки Мосбиржи (ISS, бесплатно, задержка ~15 минут), курс доллара и золото."""
 from __future__ import annotations
 
+import math
+import ssl
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
+from pathlib import Path
 
+import certifi
 import httpx
 
 from .config import MSK
@@ -11,6 +15,25 @@ from .config import MSK
 ISS = "https://iss.moex.com/iss"
 UA = {"User-Agent": "portfolio-advisor-bot/1.0"}
 TROY_OZ_G = 31.1034768
+
+
+def moex_ssl_context() -> ssl.SSLContext:
+    """Дополнительные сертификаты НУЦ используются только для iss.moex.com."""
+    context = ssl.create_default_context(cafile=certifi.where())
+    context.load_verify_locations(cafile=Path(__file__).parent / "certs" / "moex_ca.pem")
+    return context
+
+
+def market_error(error: Exception) -> str:
+    if isinstance(error, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(error):
+        return "ошибка проверки сертификата TLS у iss.moex.com"
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+        return "превышено время ожидания ответа"
+    if isinstance(error, ValueError):
+        return "биржа не вернула корректных цен"
+    return type(error).__name__
 
 
 def shares_url(tickers: list[str]) -> str:
@@ -35,7 +58,7 @@ def parse_shares(payload: dict) -> dict[str, dict]:
     for t in set(md) | set(sec):
         m, s = md.get(t, {}), sec.get(t, {})
         price = m.get("LAST") or m.get("LCURRENTPRICE") or m.get("MARKETPRICE") or s.get("PREVPRICE")
-        if price is None:
+        if price is None or not math.isfinite(float(price)) or float(price) <= 0:
             continue
         out[t] = {
             "price": float(price),
@@ -49,7 +72,11 @@ def parse_shares(payload: dict) -> dict[str, dict]:
 async def fetch_shares(client: httpx.AsyncClient, tickers: list[str]) -> dict[str, dict]:
     r = await client.get(shares_url(tickers), headers=UA, timeout=20)
     r.raise_for_status()
-    return parse_shares(r.json())
+    prices = parse_shares(r.json())
+    result = {ticker: prices[ticker] for ticker in tickers if ticker in prices}
+    if not result:
+        raise ValueError("Нет котировок запрошенных бумаг")
+    return result
 
 
 # --------------------------------------------------------------- макро
@@ -94,10 +121,10 @@ def parse_cbr_metals_xml(text: str) -> float:
     return float(recs[-1].findtext("Buy").replace(",", "."))
 
 
-async def fetch_gold_rub_per_gram(client: httpx.AsyncClient) -> float:
+async def fetch_gold_rub_per_gram(client: httpx.AsyncClient, moex: httpx.AsyncClient | None = None) -> float:
     try:
         url = f"{ISS}/engines/currency/markets/selt/boards/CETS/securities/GLDRUB_TOM.json?iss.meta=off&iss.only=marketdata,securities"
-        r = await client.get(url, headers=UA, timeout=15)
+        r = await (moex or client).get(url, headers=UA, timeout=15)
         r.raise_for_status()
         return parse_moex_gold(r.json())
     except Exception:  # noqa: BLE001 — запасной источник: учётная цена ЦБ
